@@ -11,6 +11,13 @@ VID = 0x0E8D
 PID = 0x2000
 DEFAULT_BAUD = 115200
 
+DETECT_TIMEOUT = 0.0
+POLL_INTERVAL = 0.25
+READY_TIMEOUT = 15.0
+RESPONSE_TIMEOUT = 8.0
+SERIAL_READ_TIMEOUT = 0.1
+INITIALIZE_CDC = True
+
 READY = b"READY"
 DISCONNECT = b"DISCONNECT"
 META_ACK_1 = b"ATEM0001"
@@ -172,7 +179,7 @@ class BufferedLink:
 
 
 class PySerialLink:
-    def __init__(self, port_info: object, baudrate: int, read_timeout: float) -> None:
+    def __init__(self, port_info: object) -> None:
         try:
             import serial
         except ImportError as exc:
@@ -185,11 +192,11 @@ class PySerialLink:
         self.name = f"pyserial:{device}"
         self.port = serial.Serial(
             port=device,
-            baudrate=baudrate,
+            baudrate=DEFAULT_BAUD,
             bytesize=serial.EIGHTBITS,
             parity=serial.PARITY_NONE,
             stopbits=serial.STOPBITS_ONE,
-            timeout=min(max(read_timeout, 0.01), 0.25),
+            timeout=min(max(SERIAL_READ_TIMEOUT, 0.01), 0.25),
             write_timeout=2.0,
             xonxoff=False,
             rtscts=False,
@@ -234,11 +241,7 @@ class PyUsbBulkLink:
         self.name = f"pyusb:0x{VID:04X}:0x{PID:04X}/if{interface_number}"
 
     @classmethod
-    def open_first(
-        cls,
-        baudrate: int,
-        initialize_cdc: bool,
-    ) -> "PyUsbBulkLink":
+    def open_first(cls) -> "PyUsbBulkLink":
         try:
             import usb.core
             import usb.util
@@ -326,13 +329,13 @@ class PyUsbBulkLink:
                 claimed,
                 detached,
             )
-            if initialize_cdc and comm_number is not None:
-                line_coding = struct.pack("<IBBB", baudrate, 0, 0, 8)
+            if INITIALIZE_CDC and comm_number is not None:
+                line_coding = struct.pack("<IBBB", DEFAULT_BAUD, 0, 0, 8)
                 try:
                     dev.ctrl_transfer(0x21, 0x20, 0, comm_number, line_coding, timeout=1000)
                     dev.ctrl_transfer(0x21, 0x22, 0x01, comm_number, timeout=1000)
                     print(
-                        f"[USB] CDC-ACM configured on interface {comm_number} at {baudrate} baud."
+                        f"[USB] CDC-ACM configured on interface {comm_number} at {DEFAULT_BAUD} baud."
                     )
                 except usb.core.USBError as exc:
                     print(f"[WARN] CDC-ACM control setup was not accepted: {exc}", file=sys.stderr)
@@ -406,36 +409,20 @@ def matching_serial_ports() -> list[object]:
     ]
 
 
-def wait_for_link(
-    transport: str,
-    timeout: float,
-    poll: float,
-    baudrate: int,
-    read_timeout: float,
-    initialize_cdc: bool,
-) -> Link:
+def wait_for_link() -> Link:
     started = time.monotonic()
-    usb_enabled = transport in ("auto", "usb")
-    serial_enabled = transport in ("auto", "serial")
+    usb_enabled = True
+    serial_enabled = True
     usb_warning_shown = False
 
-    if usb_enabled:
-        try:
-            import usb.core
-            import usb.util
-        except ImportError as exc:
-            if transport == "usb":
-                raise RuntimeError(
-                    "PyUSB is required for --transport usb; install it with python -m pip install pyusb"
-                ) from exc
-            usb_enabled = False
-            print("[WARN] PyUSB is unavailable; auto mode will check pyserial ports only.", file=sys.stderr)
+    try:
+        import usb.core
+        import usb.util
+    except ImportError:
+        usb_enabled = False
+        print("[WARN] PyUSB is unavailable; checking pyserial ports only.", file=sys.stderr)
 
     if serial_enabled and not serial_module_available():
-        if transport == "serial":
-            raise RuntimeError(
-                "pyserial is required for --transport serial; install it with python -m pip install pyserial"
-            )
         serial_enabled = False
         if not usb_enabled:
             raise RuntimeError("Neither PyUSB nor pyserial is installed.")
@@ -446,12 +433,10 @@ def wait_for_link(
     while True:
         if usb_enabled:
             try:
-                return PyUsbBulkLink.open_first(baudrate, initialize_cdc)
+                return PyUsbBulkLink.open_first()
             except FileNotFoundError:
                 pass
             except Exception as exc:
-                if transport == "usb":
-                    raise
                 if not usb_warning_shown:
                     print(f"[WARN] PyUSB could not claim the interface; trying serial: {exc}", file=sys.stderr)
                     usb_warning_shown = True
@@ -460,14 +445,14 @@ def wait_for_link(
         if serial_enabled:
             ports = matching_serial_ports()
             if len(ports) == 1:
-                return PySerialLink(ports[0], baudrate, read_timeout)
+                return PySerialLink(ports[0])
             if len(ports) > 1:
                 names = ", ".join(str(getattr(port, "device", "?")) for port in ports)
                 raise RuntimeError(f"Multiple matching serial ports found: {names}")
 
-        if timeout and time.monotonic() - started >= timeout:
+        if DETECT_TIMEOUT and time.monotonic() - started >= DETECT_TIMEOUT:
             raise TimeoutError(f"Preloader {VID:04X}:{PID:04X} was not detected before timeout")
-        time.sleep(poll)
+        time.sleep(POLL_INTERVAL)
 
 
 def choose_mode(requested: str) -> Mode:
@@ -495,26 +480,12 @@ def interactive_mode() -> Mode:
     return MODES[selected]
 
 
-def print_modes() -> None:
-    print("Mode requests identified for this Preloader image:")
-    for mode in MODES.values():
-        print(f"  {mode.key:<10} {mode.request.decode('ascii'):<12} -> {mode.response.decode('ascii')}")
-        print(f"             {mode.detail}")
-        if mode.warning:
-            print(f"             WARNING: {mode.warning}")
-
-
-def confirm_mode(mode: Mode, assume_yes: bool) -> None:
+def print_mode_info(mode: Mode) -> None:
     print(f"\n[TARGET] {mode.title}")
     print(f"[REQUEST] {mode.request!r}")
     print(f"[DETAIL] {mode.detail}")
     if mode.warning:
         print(f"[WARNING] {mode.warning}")
-    if assume_yes:
-        return
-    answer = input(f"Type {mode.key.upper()} to send this mode request: ").strip().upper()
-    if answer != mode.key.upper():
-        raise KeyboardInterrupt
 
 
 def receive_expected(
@@ -540,10 +511,10 @@ def request_disconnect(link: BufferedLink, label: str) -> None:
     link.send(DISCONNECT, f"{label} disconnect request")
 
 
-def request_meta(link: BufferedLink, timeout: float) -> None:
+def request_meta(link: BufferedLink) -> None:
     response = receive_expected(
         link,
-        timeout,
+        RESPONSE_TIMEOUT,
         (META_ACK_1, META_READY),
         "META initial response",
     )
@@ -552,7 +523,7 @@ def request_meta(link: BufferedLink, timeout: float) -> None:
         link.send(META_PARAMETER_V1, "META parameter block v1 (12 bytes)")
         response = receive_expected(
             link,
-            timeout,
+            RESPONSE_TIMEOUT,
             (META_ACK_2, META_READY),
             "META parameter response",
         )
@@ -560,7 +531,7 @@ def request_meta(link: BufferedLink, timeout: float) -> None:
             link.send(META_PARAMETER_V2, "META parameter block v2 (16 bytes)")
             receive_expected(
                 link,
-                timeout,
+                RESPONSE_TIMEOUT,
                 (META_READY,),
                 "META ready response",
             )
@@ -568,21 +539,21 @@ def request_meta(link: BufferedLink, timeout: float) -> None:
     request_disconnect(link, "META")
 
 
-def request_advmeta(link: BufferedLink, timeout: float) -> None:
+def request_advmeta(link: BufferedLink) -> None:
     receive_expected(
         link,
-        timeout,
+        RESPONSE_TIMEOUT,
         (ADV_META_ACK,),
         "Advanced META acknowledgement",
     )
 
 
-def request_simple_mode(link: BufferedLink, mode: Mode, timeout: float) -> bool:
+def request_simple_mode(link: BufferedLink, mode: Mode) -> bool:
     if mode.key == "at-nboot":
         try:
             receive_expected(
                 link,
-                timeout,
+                RESPONSE_TIMEOUT,
                 (mode.response,),
                 f"{mode.title} acknowledgement",
             )
@@ -592,26 +563,26 @@ def request_simple_mode(link: BufferedLink, mode: Mode, timeout: float) -> bool:
         return True
     receive_expected(
         link,
-        timeout,
+        RESPONSE_TIMEOUT,
         (mode.response,),
         f"{mode.title} acknowledgement",
     )
     return True
 
 
-def run_mode(link: Link, mode: Mode, ready_timeout: float, response_timeout: float) -> None:
+def run_mode(link: Link, mode: Mode) -> None:
     channel = BufferedLink(link)
-    channel.wait_one(READY, ready_timeout, "Preloader READY")
+    channel.wait_one(READY, READY_TIMEOUT, "Preloader READY")
     channel.send(mode.request, f"{mode.title} request")
 
     if mode.key == "meta":
-        request_meta(channel, response_timeout)
+        request_meta(channel)
         acknowledged = True
     elif mode.key == "advmeta":
-        request_advmeta(channel, response_timeout)
+        request_advmeta(channel)
         acknowledged = True
     else:
-        acknowledged = request_simple_mode(channel, mode, response_timeout)
+        acknowledged = request_simple_mode(channel, mode)
 
     if acknowledged:
         print(f"\n[ACK] Preloader acknowledged the {mode.title} request.")
@@ -632,60 +603,25 @@ def run_mode(link: Link, mode: Mode, ready_timeout: float, response_timeout: flo
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Request supported MediaTek Preloader boot modes over USB 0E8D:2000."
+        description="Request MediaTek Preloader boot modes over USB 0E8D:2000."
     )
     parser.add_argument(
         "--mode",
         default="menu",
-        help="Mode key or exact token. Use --list-modes to show the mode requests identified in this image.",
+        help="Mode key or exact token. Default shows an interactive menu.",
     )
-    parser.add_argument(
-        "--transport",
-        choices=("auto", "usb", "serial"),
-        default="auto",
-        help="auto prefers PyUSB bulk endpoints and falls back to a matching pyserial CDC-ACM port.",
-    )
-    parser.add_argument("--baud", type=int, default=DEFAULT_BAUD, help="CDC-ACM/serial baud rate.")
-    parser.add_argument("--detect-timeout", type=float, default=0.0, help="Detection timeout in seconds; 0 means no limit.")
-    parser.add_argument("--poll", type=float, default=0.25, help="USB detection polling interval in seconds.")
-    parser.add_argument("--ready-timeout", type=float, default=15.0, help="Wait for Preloader READY in seconds.")
-    parser.add_argument("--response-timeout", type=float, default=8.0, help="Wait for each protocol response in seconds.")
-    parser.add_argument("--no-cdc-init", action="store_true", help="Skip CDC-ACM line-coding and DTR setup for raw USB transport.")
-    parser.add_argument("--list-modes", action="store_true", help="List the six USB mode requests identified in this Preloader image.")
-    parser.add_argument("--dry-run", action="store_true", help="Print the selected request without connecting to the device.")
-    parser.add_argument("--yes", action="store_true", help="Skip the exact mode-name confirmation prompt.")
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
-    if args.list_modes:
-        print_modes()
-        return 0
-    if args.detect_timeout < 0 or args.poll <= 0:
-        print("[ERROR] Detection timeout must be >= 0 and poll must be > 0.", file=sys.stderr)
-        return 2
-    if args.baud <= 0 or args.ready_timeout <= 0 or args.response_timeout <= 0:
-        print("[ERROR] Baud rate and protocol timeouts must be greater than zero.", file=sys.stderr)
-        return 2
-
     try:
         mode = interactive_mode() if args.mode.strip().lower() == "menu" else choose_mode(args.mode)
-        confirm_mode(mode, args.yes)
-        if args.dry_run:
-            print("[DRY RUN] No USB/serial device was opened and no request was sent.")
-            return 0
-        link = wait_for_link(
-            args.transport,
-            args.detect_timeout,
-            args.poll,
-            args.baud,
-            0.1,
-            not args.no_cdc_init,
-        )
+        print_mode_info(mode)
+        link = wait_for_link()
         print(f"[OPEN] Connected using {link.name}")
         try:
-            run_mode(link, mode, args.ready_timeout, args.response_timeout)
+            run_mode(link, mode)
         finally:
             link.close()
         return 0
