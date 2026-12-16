@@ -26,24 +26,12 @@ MediaTek Preloader の USB 接続を検出し、対応する起動モード要�
 スクリプトと同じフォルダーで実行します。
 
 ```bash
-# モード一覧
-python3 mtk_preloader_modes.py --list-modes
-
-# 接続せずに要求内容だけ確認
-python3 mtk_preloader_modes.py --mode meta --dry-run
-
 # メニューから選択して実行（既定：auto 接続）
 python3 mtk_preloader_modes.py
 
 # モードを指定して実行
 python3 mtk_preloader_modes.py --mode fastboot
 
-# USB Bulk / シリアルを明示
-python3 mtk_preloader_modes.py --transport usb --mode meta
-python3 mtk_preloader_modes.py --transport serial --mode fastboot
-
-# 検出待ちを30秒に制限
-python3 mtk_preloader_modes.py --mode fastboot --detect-timeout 30
 ```
 
 ## 実行手順
